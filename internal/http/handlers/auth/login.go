@@ -1,0 +1,106 @@
+package handlers
+
+import (
+	"database/sql"
+	"encoding/json"
+	"log"
+	"net/http"
+	"os"
+	"strconv"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/grazierShahid/auth-service/internal/database"
+	"github.com/grazierShahid/auth-service/internal/models"
+	"github.com/grazierShahid/auth-service/internal/utils"
+	"golang.org/x/crypto/bcrypt"
+)
+
+func Login(w http.ResponseWriter, r *http.Request) {
+	var req models.LoginRequest
+
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		utils.ErrorResponse(w, http.StatusBadRequest, "Invalid Reqeust Body")
+		return
+	}
+
+	// Basic validation
+	if req.Email == "" || req.Password == "" {
+		utils.ErrorResponse(w, http.StatusNoContent, "Email and password are required")
+		return
+	}
+
+	// Get user from database
+	var user models.User
+	err := database.DB.QueryRow(`
+        SELECT id, email, password_hash, email_verified, user_type, active
+        FROM users
+        WHERE email = $1
+    `, req.Email).Scan(&user.ID, &user.Email, &user.PasswordHash, &user.EmailVerified, &user.UserType, &user.Active)
+
+	if err == sql.ErrNoRows {
+		utils.ErrorResponse(w, http.StatusBadRequest, "Invalid email or password")
+		return
+	}
+	if err != nil {
+		log.Printf("Database error: %v", err)
+		utils.ErrorResponse(w, http.StatusInternalServerError, "Internal server error")
+		return
+	}
+
+	if !user.Active {
+		utils.ErrorResponse(w, http.StatusForbidden, "Account is deactivated")
+		return
+	}
+
+	// Check if email is verified
+	// if !user.EmailVerified {
+	// 	http.Error(w, "Please verify your email before logging in", http.StatusUnauthorized)
+	// 	return
+	// }
+
+	// Verify password
+	salt_pass := os.Getenv("PASSWORD_SALT")
+	err = bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(req.Password+salt_pass))
+	if err != nil {
+		utils.ErrorResponse(w, http.StatusBadRequest, "email or password invalid")
+		return
+	}
+
+	// Generate JWT token
+	expiry := os.Getenv("JWT_EXPIRY")
+	exp, _ := strconv.Atoi(expiry)
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"user_id":   user.ID,
+		"email":     user.Email,
+		"user_type": user.UserType,
+		"exp":       time.Now().Add(time.Duration(exp) * time.Hour).Unix(),
+	})
+
+	tokenString, err := token.SignedString([]byte(os.Getenv("JWT_SECRET")))
+	if err != nil {
+		log.Printf("Error generating token: %v", err)
+		utils.ErrorResponse(w, http.StatusInternalServerError, "Internal Server Error")
+		return
+	}
+
+	// Set JWT token in HTTP-only cookie
+	http.SetCookie(w, &http.Cookie{
+		Name:     "auth_token",
+		Value:    tokenString,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   exp * 60 * 60, // exp came from .env
+	})
+
+	response := models.LoginResponse{
+		UserID:    user.ID.String(),
+		Email:     user.Email,
+		UserType:  user.UserType,
+		ExpiresIn: 24 * 60 * 60, // 24 hours in seconds
+	}
+
+	utils.SuccessResponse(w, http.StatusAccepted, "User loging success", response)
+}
